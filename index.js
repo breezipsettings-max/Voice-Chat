@@ -8,7 +8,7 @@ app.use(cors());
 app.use(express.json({ limit: '256kb' }));
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, maxPayload: 128 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 128 * 1024, path: '/relay' });
 
 const MAX_ROOM = 64;
 const STALE_MS = 15000;
