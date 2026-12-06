@@ -1,60 +1,183 @@
 const express = require('express');
+const http = require('http');
+const { WebSocketServer } = require('ws');
 const cors = require('cors');
+
 const app = express();
-
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '256kb' }));
 
-var voiceData = {}; 
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, maxPayload: 128 * 1024 });
 
-// 1. THE WEBSITE INTERFACE
-// This is what you see when you visit the URL in Chrome/Edge
-app.get('/', function(req, res) {
-    var userList = Object.keys(voiceData).map(id => `<li>User ID: ${id} [ALIVE]</li>`).join('');
-    
-    res.send(`
-        <body style="background:#0a0a0a; color:#00ff00; font-family: 'Courier New', monospace; padding: 40px;">
-            <div style="border: 2px solid #00ff00; padding: 20px; box-shadow: 0 0 15px #00ff00;">
-                <h1 style="text-shadow: 2px 2px #005500;">BREEZIP GLOBAL VOICE ENGINE</h1>
-                <hr style="border-color:#00ff00;">
-                <p><strong>STATUS:</strong> <span style="color:white; background:green; padding:2px 5px;">OPERATIONAL</span></p>
-                <p><strong>ACTIVE NODES:</strong> ${Object.keys(voiceData).length}</p>
-                <div style="background:#111; padding:10px; border:1px solid #333;">
-                    <p style="color:#888;">// CONNECTION_LOG:</p>
-                    <ul style="list-style:none; padding:0;">
-                        ${userList || '<li style="color:#555;">Waiting for connections...</li>'}
-                    </ul>
-                </div>
-                <p style="font-size:12px; margin-top:20px; color:#444;">BANDICAM_MPEG4_COMPATIBLE // 2026_BUILD</p>
-            </div>
-        </body>
-    `);
+const MAX_ROOM = 64;
+const STALE_MS = 15000;
+const SWEEP_MS = 5000;
+
+// room -> Map<userId, { ws, state, seen }>
+const rooms = new Map();
+
+function getRoom(id) {
+  let r = rooms.get(id);
+  if (!r) { r = new Map(); rooms.set(id, r); }
+  return r;
+}
+
+function send(ws, obj) {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+function broadcast(room, obj, skipId) {
+  const r = rooms.get(room);
+  if (!r) return;
+  const data = JSON.stringify(obj);
+  for (const [uid, e] of r) {
+    if (uid === skipId || !e.ws || e.ws.readyState !== 1) continue;
+    e.ws.send(data);
+  }
+}
+
+function roster(room, skipId) {
+  const r = rooms.get(room);
+  if (!r) return [];
+  const now = Date.now();
+  const out = [];
+  for (const [uid, e] of r) {
+    if (uid === skipId) continue;
+    if (now - e.seen > STALE_MS) continue;
+    out.push(e.state);
+  }
+  return out;
+}
+
+function upsert(room, userId, state) {
+  const r = getRoom(room);
+  if (!r.has(userId) && r.size >= MAX_ROOM) return false;
+  const existing = r.get(userId);
+  r.set(userId, {
+    ws: existing ? existing.ws : null,
+    state,
+    seen: Date.now()
+  });
+  return true;
+}
+
+// ---------- status page ----------
+app.get('/', (req, res) => {
+  const rows = [];
+  for (const [id, r] of rooms) {
+    const live = [...r.values()].filter(e => Date.now() - e.seen < STALE_MS).length;
+    if (live) rows.push(`<li>${id.slice(0, 12)}… <b>${live}</b> node(s)</li>`);
+  }
+  res.send(`<body style="background:#0a0a0a;color:#0f0;font-family:'Courier New',monospace;padding:40px">
+    <div style="border:2px solid #0f0;padding:20px;box-shadow:0 0 15px #0f0">
+      <h1>BREEZIP GLOBAL VOICE ENGINE</h1>
+      <p>ROOMS: ${rooms.size}</p>
+      <ul style="list-style:none;padding:0">${rows.join('') || '<li style="color:#555">no active nodes</li>'}</ul>
+    </div></body>`);
 });
 
-// 2. THE ROBLOX DATA RELAY
-app.post('/', function(req, res) {
-    var userId = req.body.userId;
-    var data = req.body.data;
-    
-    if (userId) {
-        voiceData[userId] = { 
-            info: data, 
-            ts: Date.now() 
-        };
+// ---------- HTTP polling fallback ----------
+app.post('/relay', (req, res) => {
+  const { room, userId, name, state } = req.body || {};
+  if (!room || !userId) return res.status(400).json({ error: 'room+userId required' });
+
+  const entry = Object.assign({}, state, { userId: String(userId), name: name || 'Player' });
+  if (!upsert(room, String(userId), entry)) {
+    return res.status(503).json({ error: 'room full' });
+  }
+  res.json({ peers: roster(room, String(userId)) });
+});
+
+// ---------- websocket ----------
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.room = null;
+  ws.uid = null;
+
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!msg || !msg.Type) return;
+
+    if (msg.Type === 'Hello') {
+      const room = String(msg.JobId || 'global');
+      const uid = String(msg.UserId || '');
+      if (!uid) return;
+
+      const state = {
+        userId: uid,
+        name: msg.PlayerName || 'Player',
+        muted: true,
+        speaking: false,
+        dead: false,
+        team: [45, 45, 45]
+      };
+      if (!upsert(room, uid, state)) { send(ws, { Type: 'Error', Reason: 'full' }); return; }
+
+      const r = getRoom(room);
+      const prev = r.get(uid);
+      if (prev && prev.ws && prev.ws !== ws) { try { prev.ws.close(); } catch {} }
+      r.get(uid).ws = ws;
+      ws.room = room;
+      ws.uid = uid;
+
+      send(ws, { Type: 'Roster', Peers: roster(room, uid) });
+      broadcast(room, { Type: 'Join', Peer: state }, uid);
+      return;
     }
-    
-    // Clean up users who haven't sent data in 5 seconds
-    var now = Date.now();
-    for (var id in voiceData) {
-        if (now - voiceData[id].ts > 5000) {
-            delete voiceData[id];
-        }
+
+    if (!ws.room || !ws.uid) return;
+    const r = rooms.get(ws.room);
+    if (!r) return;
+    const e = r.get(ws.uid);
+    if (!e) return;
+    e.seen = Date.now();
+
+    if (msg.Type === 'State') {
+      Object.assign(e.state, msg.State || {});
+      broadcast(ws.room, { Type: 'State', Peer: e.state }, ws.uid);
+    } else if (msg.Type === 'Leave') {
+      r.delete(ws.uid);
+      broadcast(ws.room, { Type: 'Leave', UserId: ws.uid });
+      ws.uid = null;
     }
+  });
 
-    res.status(200).json(voiceData);
+  ws.on('close', () => {
+    if (!ws.room || !ws.uid) return;
+    const r = rooms.get(ws.room);
+    if (r && r.get(ws.uid) && r.get(ws.uid).ws === ws) {
+      r.delete(ws.uid);
+      broadcast(ws.room, { Type: 'Leave', UserId: ws.uid });
+      if (!r.size) rooms.delete(ws.room);
+    }
+  });
 });
 
-var PORT = process.env.PORT || 10000;
-app.listen(PORT, '0.0.0.0', function() {
-    console.log("Voice Chat Yeah");
-});
+// ---------- sweep + heartbeat ----------
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, r] of rooms) {
+    for (const [uid, e] of r) {
+      if (now - e.seen > STALE_MS) {
+        r.delete(uid);
+        broadcast(id, { Type: 'Leave', UserId: uid });
+      }
+    }
+    if (!r.size) rooms.delete(id);
+  }
+}, SWEEP_MS);
+
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+
+const PORT = process.env.PORT || 10000;
+server.listen(PORT, '0.0.0.0', () => console.log('relay up on ' + PORT));
