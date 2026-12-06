@@ -102,12 +102,22 @@ wss.on('connection', (ws) => {
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || !msg.Type) return;
 
+    if (msg.Type === 'Ping') {
+      if (!ws.room || !ws.uid) return;
+      const p = rooms.get(ws.room);
+      const pe = p && p.get(ws.uid);
+      if (pe) pe.seen = Date.now();
+      return;
+    }
+
     if (msg.Type === 'Hello') {
       const room = String(msg.JobId || 'global');
       const uid = String(msg.UserId || '');
       if (!uid) return;
 
-      const state = {
+      const r = getRoom(room);
+      const existing = r.get(uid);
+      const state = existing ? existing.state : {
         userId: uid,
         name: msg.PlayerName || 'Player',
         muted: true,
@@ -115,9 +125,14 @@ wss.on('connection', (ws) => {
         dead: false,
         team: [45, 45, 45]
       };
-      if (!upsert(room, uid, state)) { send(ws, { Type: 'Error', Reason: 'full' }); return; }
+      state.name = msg.PlayerName || state.name || 'Player';
 
-      const r = getRoom(room);
+      if (!upsert(room, uid, state)) {
+        send(ws, { Type: 'Error', Reason: 'full' });
+        try { ws.close(); } catch {}
+        return;
+      }
+
       const prev = r.get(uid);
       if (prev && prev.ws && prev.ws !== ws) { try { prev.ws.close(); } catch {} }
       r.get(uid).ws = ws;
@@ -132,8 +147,22 @@ wss.on('connection', (ws) => {
     if (!ws.room || !ws.uid) return;
     const r = rooms.get(ws.room);
     if (!r) return;
-    const e = r.get(ws.uid);
-    if (!e) return;
+
+    let e = r.get(ws.uid);
+    if (!e) {
+      if (!upsert(ws.room, ws.uid, {
+        userId: ws.uid,
+        name: 'Player',
+        muted: true,
+        speaking: false,
+        dead: false,
+        team: [45, 45, 45]
+      })) return;
+      e = r.get(ws.uid);
+      e.ws = ws;
+      send(ws, { Type: 'Roster', Peers: roster(ws.room, ws.uid) });
+      broadcast(ws.room, { Type: 'Join', Peer: e.state }, ws.uid);
+    }
     e.seen = Date.now();
 
     if (msg.Type === 'State') {
