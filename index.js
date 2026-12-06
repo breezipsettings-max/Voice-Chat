@@ -15,6 +15,12 @@ const STALE_MS = 15000;
 const SWEEP_MS = 5000;
 const LOG_MAX = 300;
 
+const LEVEL_LOG_MS = 1000;
+const POLL_LOG_MS = 5000;
+
+const DB_FLOOR = -60;
+const DB_CEIL = -18;
+
 // ---------- event log ----------
 const events = [];
 let connSeq = 0;
@@ -26,12 +32,21 @@ function logEvent(kind, data) {
   console.log(`[${e.at}] ${kind} ${JSON.stringify(data)}`);
 }
 
+function bar(level) {
+  const n = Math.max(0, Math.min(10, Math.round((level || 0) * 10)));
+  return '█'.repeat(n).padEnd(10, '░');
+}
+
+function approxDb(level) {
+  return Math.round(DB_FLOOR + Math.max(0, Math.min(1, level || 0)) * (DB_CEIL - DB_FLOOR));
+}
+
 function ipOf(req) {
   const fwd = (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   return fwd || req.socket.remoteAddress || 'unknown';
 }
 
-// room -> Map<userId, { ws, state, seen }>
+// room -> Map<userId, { ws, state, seen, talkingSince, talkTotalMs, lastLevelLog, pollLogAt }>
 const rooms = new Map();
 
 function getRoom(id) {
@@ -74,31 +89,94 @@ function roster(room, skipId) {
 function upsert(room, userId, state) {
   const r = getRoom(room);
   if (!r.has(userId) && r.size >= MAX_ROOM) return false;
-  const existing = r.get(userId);
+  const prev = r.get(userId);
   r.set(userId, {
-    ws: existing ? existing.ws : null,
+    ws: prev ? prev.ws : null,
     state,
-    seen: Date.now()
+    seen: Date.now(),
+    talkingSince: prev ? prev.talkingSince : null,
+    talkTotalMs: prev ? prev.talkTotalMs : 0,
+    lastLevelLog: 0,
+    pollLogAt: 0
   });
   return true;
+}
+
+// ---------- voice telemetry ----------
+function noteVoice(entry, ctx) {
+  const now = Date.now();
+  const lvl = Math.max(0, Math.min(1, typeof entry.state.level === 'number' ? entry.state.level : 0));
+  const talking = entry.state.speaking === true
+    && entry.state.muted !== true
+    && entry.state.canTalk !== false;
+
+  if (talking && !entry.talkingSince) {
+    entry.talkingSince = now;
+    logEvent('VOICE_START', { ...ctx, level: +lvl.toFixed(2) });
+  } else if (!talking && entry.talkingSince) {
+    const durationMs = now - entry.talkingSince;
+    entry.talkTotalMs += durationMs;
+    entry.talkingSince = null;
+    logEvent('VOICE_STOP', { ...ctx, durationMs });
+  }
+
+  if (talking && now - entry.lastLevelLog >= LEVEL_LOG_MS) {
+    entry.lastLevelLog = now;
+    logEvent('VOICE_LEVEL', {
+      ...ctx,
+      level: +lvl.toFixed(2),
+      db: approxDb(lvl),
+      bar: bar(lvl)
+    });
+  }
+}
+
+function noteMute(entry, ctx) {
+  const isMuted = entry.state.muted !== false;
+  if (entry.wasMuted === isMuted) return;
+  entry.wasMuted = isMuted;
+  logEvent(isMuted ? 'VOICE_MUTE' : 'VOICE_UNMUTE', ctx);
 }
 
 // ---------- status page ----------
 app.get('/', (req, res) => {
   const rows = [];
+  const voice = [];
+
   for (const [id, r] of rooms) {
-    const live = [...r.values()].filter(e => Date.now() - e.seen < STALE_MS).length;
-    if (live) rows.push(`<li>${id.slice(0, 12)}… <b>${live}</b> node(s)</li>`);
+    const live = [...r.values()].filter(e => Date.now() - e.seen < STALE_MS);
+    if (!live.length) continue;
+    rows.push(`<li>${id.slice(0, 12)}… <b>${live.length}</b> node(s)</li>`);
+
+    for (const [uid, e] of r) {
+      if (Date.now() - e.seen > STALE_MS) continue;
+      const talking = !!e.talkingSince;
+      const lvl = typeof e.state.level === 'number' ? e.state.level : 0;
+      const muted = e.state.muted !== false;
+      const tag = muted ? 'MUTE' : (talking ? 'LIVE' : 'idle');
+      voice.push(
+        `<li style="color:${talking ? '#0f0' : '#666'}">` +
+        `${tag} <b>${e.state.name || 'Player'}</b> [${uid}] ` +
+        `<span style="color:#0f0">${bar(talking ? lvl : 0)}</span> ` +
+        `${talking ? approxDb(lvl) + ' dB' : ''} ` +
+        `${e.talkingSince ? Math.round((Date.now() - e.talkingSince) / 1000) + 's' : ''}</li>`
+      );
+    }
   }
-  const tail = events.slice(-40).reverse().map(e =>
-    `<li style="color:#777">${e.at.slice(11, 19)} <b style="color:#0f0">${e.kind}</b> ${e.room ? 'room=' + String(e.room).slice(0, 10) + '… ' : ''}${e.uid ? 'uid=' + e.uid + ' ' : ''}${e.ip ? e.ip : ''}</li>`
-  ).join('');
+
+  const tail = events.slice(-40).reverse().map(e => {
+    const who = `${e.room ? 'room=' + String(e.room).slice(0, 10) + '… ' : ''}${e.uid ? 'uid=' + e.uid + ' ' : ''}`;
+    const extra = e.bar ? `${e.bar} ${e.db}dB` : (e.durationMs != null ? `${e.durationMs}ms` : (e.ip || ''));
+    return `<li style="color:#777">${e.at.slice(11, 19)} <b style="color:#0f0">${e.kind}</b> ${who}${extra}</li>`;
+  }).join('');
 
   res.send(`<body style="background:#0a0a0a;color:#0f0;font-family:'Courier New',monospace;padding:40px">
     <div style="border:2px solid #0f0;padding:20px;box-shadow:0 0 15px #0f0">
       <h1>BREEZIP GLOBAL VOICE ENGINE</h1>
-      <p>ROOMS: ${rooms.size} | SOCKETS: ${wss.clients.size} | <a style="color:#0f0" href="/log">/log</a></p>
+      <p>ROOMS: ${rooms.size} | SOCKETS: ${wss.clients.size} | <a style="color:#0f0" href="/log">/log</a> | <a style="color:#0f0" href="/voice">/voice</a></p>
       <ul style="list-style:none;padding:0">${rows.join('') || '<li style="color:#555">no active nodes</li>'}</ul>
+      <h2 style="font-size:14px;border-top:1px solid #0f0;padding-top:12px">MIC BUS</h2>
+      <ul style="list-style:none;padding:0;font-size:12px">${voice.join('') || '<li style="color:#555">silence</li>'}</ul>
       <h2 style="font-size:14px;border-top:1px solid #0f0;padding-top:12px">EVENT LOG</h2>
       <ul style="list-style:none;padding:0;font-size:12px">${tail || '<li style="color:#555">no events</li>'}</ul>
     </div></body>`);
@@ -106,6 +184,32 @@ app.get('/', (req, res) => {
 
 app.get('/log', (req, res) => {
   res.json(events);
+});
+
+app.get('/voice', (req, res) => {
+  const now = Date.now();
+  const out = [];
+  for (const [room, r] of rooms) {
+    for (const [uid, e] of r) {
+      if (now - e.seen > STALE_MS) continue;
+      const lvl = typeof e.state.level === 'number' ? e.state.level : 0;
+      out.push({
+        room,
+        uid,
+        name: e.state.name || 'Player',
+        muted: e.state.muted !== false,
+        canTalk: e.state.canTalk,
+        level: +lvl.toFixed(3),
+        db: approxDb(lvl),
+        talking: !!e.talkingSince,
+        talkingMs: e.talkingSince ? now - e.talkingSince : 0,
+        totalTalkMs: e.talkTotalMs + (e.talkingSince ? now - e.talkingSince : 0),
+        lastSeenMsAgo: now - e.seen
+      });
+    }
+  }
+  out.sort((a, b) => b.talkingMs - a.talkingMs);
+  res.json({ at: new Date().toISOString(), count: out.length, users: out });
 });
 
 // ---------- HTTP polling fallback ----------
@@ -118,8 +222,27 @@ app.post('/relay', (req, res) => {
     logEvent('ROOM_FULL_HTTP', { room: String(room), uid: String(userId), ip: ipOf(req) });
     return res.status(503).json({ error: 'room full' });
   }
-  logEvent('HTTP_POLL', { room: String(room), uid: String(userId), name: name || 'Player', ip: ipOf(req) });
-  res.json({ peers: roster(room, String(userId)) });
+
+  const r = rooms.get(String(room));
+  const e = r.get(String(userId));
+  const ip = ipOf(req);
+  const ctx = { room: String(room), uid: String(userId), name: name || 'Player', ip, via: 'http' };
+
+  noteMute(e, ctx);
+  noteVoice(e, ctx);
+
+  const now = Date.now();
+  if (now - e.pollLogAt >= POLL_LOG_MS) {
+    e.pollLogAt = now;
+    logEvent('HTTP_POLL', {
+      ...ctx,
+      mic: e.state.muted !== false ? 'muted' : (e.talkingSince ? 'live' : 'open'),
+      level: +(e.state.level || 0).toFixed(2),
+      bar: bar(e.state.level)
+    });
+  }
+
+  res.json({ peers: roster(String(room), String(userId)) });
 });
 
 // ---------- websocket ----------
@@ -162,6 +285,7 @@ wss.on('connection', (ws, req) => {
         muted: true,
         speaking: false,
         dead: false,
+        level: 0,
         team: [45, 45, 45]
       };
       state.name = msg.PlayerName || state.name || 'Player';
@@ -178,11 +302,21 @@ wss.on('connection', (ws, req) => {
         logEvent('WS_REPLACE', { connId, ip: ws.ip, room, uid });
         try { prev.ws.close(); } catch {}
       }
-      r.get(uid).ws = ws;
+      const entry = r.get(uid);
+      entry.ws = ws;
+      entry.wasMuted = entry.state.muted !== false;
       ws.room = room;
       ws.uid = uid;
 
-      logEvent('HELLO', { connId, ip: ws.ip, room, uid, name: state.name, size: r.size });
+      logEvent('HELLO', {
+        connId,
+        ip: ws.ip,
+        room,
+        uid,
+        name: state.name,
+        size: r.size,
+        mic: entry.state.muted === false ? 'open' : 'muted'
+      });
 
       send(ws, { Type: 'Roster', Peers: roster(room, uid) });
       broadcast(room, { Type: 'Join', Peer: state }, uid);
@@ -201,6 +335,7 @@ wss.on('connection', (ws, req) => {
         muted: true,
         speaking: false,
         dead: false,
+        level: 0,
         team: [45, 45, 45]
       })) return;
       e = r.get(ws.uid);
@@ -210,12 +345,26 @@ wss.on('connection', (ws, req) => {
     }
     e.seen = Date.now();
 
+    const ctx = { room: ws.room, uid: ws.uid, name: e.state.name, ip: ws.ip, via: 'ws' };
+
     if (msg.Type === 'State') {
       Object.assign(e.state, msg.State || {});
+      if (typeof e.state.level === 'number' && isFinite(e.state.level)) {
+        e.state.level = Math.max(0, Math.min(1, e.state.level));
+      } else {
+        e.state.level = 0;
+      }
+
+      noteMute(e, ctx);
+      noteVoice(e, ctx);
       broadcast(ws.room, { Type: 'State', Peer: e.state }, ws.uid);
     } else if (msg.Type === 'Leave') {
+      if (e.talkingSince) {
+        e.talkTotalMs += Date.now() - e.talkingSince;
+        e.talkingSince = null;
+      }
       r.delete(ws.uid);
-      logEvent('LEAVE', { connId, room: ws.room, uid: ws.uid });
+      logEvent('LEAVE', { ...ctx, totalTalkMs: e.talkTotalMs });
       broadcast(ws.room, { Type: 'Leave', UserId: ws.uid });
       ws.uid = null;
     }
@@ -239,7 +388,12 @@ setInterval(() => {
   for (const [id, r] of rooms) {
     for (const [uid, e] of r) {
       if (now - e.seen > STALE_MS) {
-        logEvent('STALE_DROP', { room: id, uid, silent: now - e.seen });
+        logEvent('STALE_DROP', {
+          room: id,
+          uid,
+          silent: now - e.seen,
+          totalTalkMs: e.talkTotalMs + (e.talkingSince ? now - e.talkingSince : 0)
+        });
         r.delete(uid);
         broadcast(id, { Type: 'Leave', UserId: uid });
       }
